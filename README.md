@@ -2,20 +2,24 @@
 
 A small command-line tool for learning how LLM tokenizers see text. Give it a file or a string
 and it reports UTF-8 bytes, Unicode code points, token count, bytes per token, estimated
-input cost and how much of a model's context window the input would fill. It can also print
+cost and how much of a model's context window the input would fill. It can also print
 the individual tokens so you can see where the tokenizer cut the text.
 
 ```console
 $ token-analyzer ./samples/service.ts
 
 File: samples/service.ts
+Model: gpt-4o
 UTF-8 bytes: 779
 Unicode code points: 779
 Token count: 186 (o200k_base)
 Bytes per token: 4.19
-Estimated input cost: $0.000465 (at $2.5/1M tokens)
+Estimated input cost: $0.000465 (at $2.5/1M input tokens)
 Context utilization: 0.1453% of 128,000 tokens
 ```
+
+The model, prices, context window and expected response length are all configurable, with
+flags, model presets or a config file. See [Configuration](#configuration).
 
 What the measurements show (English vs Bengali, readable vs abbreviated identifiers, JSON
 and logs, cost and context) is written up in
@@ -23,6 +27,7 @@ and logs, cost and context) is written up in
 
 - [Quick start](#quick-start)
 - [Usage](#usage)
+- [Configuration](#configuration)
 - [Project layout](#project-layout)
 - [How it works](#how-it-works)
 - [Design decisions](#design-decisions)
@@ -65,30 +70,59 @@ npm run compare      # prints every comparison table
 token-analyzer <file>                Analyse a file
 token-analyzer --text "some text"    Analyse a literal string
 cat file | token-analyzer -          Analyse stdin
+token-analyzer --list-models         Show available models and their settings
 
-Options:
-  -e, --encoding <name>   Tokenizer encoding (default o200k_base)
-                          one of: o200k_base, cl100k_base, p50k_base, r50k_base, gpt2
-  -p, --price <usd>       Input price in USD per 1M tokens (default 2.5)
-  -c, --context <tokens>  Context window size in tokens (default 128000)
-  -s, --show-tokens [n]   Print the first n tokens with their text (default 50)
-  -h, --help              Show this help
+Model and pricing (flags override the model's values):
+  -m, --model <name>          Model preset (default gpt-4o, or "defaultModel" from config)
+  -e, --encoding <name>       Tokenizer: o200k_base, cl100k_base, p50k_base, r50k_base, gpt2
+  -p, --price <usd>           Input price in USD per 1M tokens
+      --output-price <usd>    Output price in USD per 1M tokens
+  -c, --context <tokens>      Context window size in tokens
+  -o, --output-tokens <n>     Expected response length; adds output cost and
+                              reserves room in the context window (default 0)
+
+Other:
+      --config <path>         Config file (default: ./token-analyzer.config.json,
+                              then ~/.config/token-analyzer/config.json)
+  -s, --show-tokens [n]       Print the first n tokens with their text (default 50)
+      --json                  Print the result as JSON
+  -h, --help                  Show this help
 ```
 
 When running from source, put the arguments after `--` so npm passes them on:
-`npm run analyze -- <file> [options]`.
+`npm run analyze -- <file> [options]`. Numbers may be written as `200_000` or `200,000`.
 
 ### Examples
 
 ```bash
-# Which model's tokenizer? o200k_base = GPT-4o / GPT-4.1 / o-series, cl100k_base = GPT-4
-token-analyzer samples/bengali.txt --encoding cl100k_base
+# Switch model: encoding, prices and context window change together
+token-analyzer samples/large/orders.json --model gpt-4.1
 
-# Model with a different price and window (e.g. $3 per 1M input tokens, 200k window)
-token-analyzer samples/large/orders.json --price 3 --context 200_000
+# Estimate a full request: the input file plus an expected 2,000-token answer
+token-analyzer samples/service.ts --model gpt-4o-mini --output-tokens 2000
+
+# Override just one value of a model, e.g. a negotiated price or a smaller window
+token-analyzer samples/large/app.log --model gpt-4o --price 2 --context 64_000
+
+# Compare tokenizers on the same text
+token-analyzer samples/bengali.txt --encoding cl100k_base
 
 # See exactly where the tokens are cut
 token-analyzer --text "calculateMonthlyRevenue calcMthRev" --show-tokens
+
+# Machine-readable output, e.g. for scripts or jq
+token-analyzer samples/english.txt --json
+```
+
+With `--output-tokens`, the report gains output and total cost lines, and the context
+utilization includes the reserved output, because the response has to fit in the same
+window as the input:
+
+```
+Estimated input cost: $0.000372 (at $2/1M input tokens)
+Estimated output cost: $0.0160 (2,000 tokens at $8/1M output tokens)
+Estimated total cost: $0.0164
+Context utilization: 0.2087% of 1,047,576 tokens (186 input + 2,000 output)
 ```
 
 `--show-tokens` prints each token's index, ID and text. The text is JSON-quoted so spaces and
@@ -115,7 +149,77 @@ in the findings document.
 |---|---|
 | `0` | Success |
 | `1` | Runtime error, e.g. the file does not exist |
-| `2` | Usage error, e.g. an unknown encoding or a non-numeric `--price`; help is printed |
+| `1` | Config problem, e.g. invalid JSON, an unknown model or a missing model field |
+| `2` | Usage error, e.g. an unknown flag or encoding, or a non-numeric `--price`; help is printed |
+
+---
+
+## Configuration
+
+Settings come from three places. The higher one wins, and each flag only overrides the
+single value it names:
+
+1. **Flags:** `--price`, `--output-price`, `--context`, `--encoding`, `--output-tokens`
+2. **The selected model:** `--model`, else `defaultModel` from the config file, else `gpt-4o`
+3. **Top-level config values:** currently only `outputTokens`
+
+### Built-in models
+
+| Model | Encoding | Input / 1M | Output / 1M | Context |
+|---|---|---:|---:|---:|
+| `gpt-4o` (default) | `o200k_base` | $2.50 | $10.00 | 128,000 |
+| `gpt-4o-mini` | `o200k_base` | $0.15 | $0.60 | 128,000 |
+| `gpt-4.1` | `o200k_base` | $2.00 | $8.00 | 1,047,576 |
+
+These are OpenAI's Standard-tier list prices, checked in December 2026. Only models whose
+tokenizer this tool ships are built in, so their token counts are exact. Prices change: correct
+them in a config file instead of editing the code.
+
+### Config file
+
+The first file found is used:
+
+1. the path given with `--config <path>` (must exist)
+2. `./token-analyzer.config.json` in the current folder
+3. `~/.config/token-analyzer/config.json` (or `$XDG_CONFIG_HOME/token-analyzer/config.json`)
+
+Every field is optional. See
+[`token-analyzer.config.example.json`](token-analyzer.config.example.json):
+
+```json
+{
+  "defaultModel": "gpt-4o-mini",
+  "outputTokens": 1000,
+  "models": {
+    "gpt-4o": { "inputPricePerMillion": 2.5 },
+    "gpt-4-legacy": {
+      "encoding": "cl100k_base",
+      "inputPricePerMillion": 30,
+      "outputPricePerMillion": 60,
+      "contextWindow": 8192
+    }
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `defaultModel` | Model used when `--model` is not given |
+| `outputTokens` | Default expected response length (0 = input cost only) |
+| `models.<name>` | A new model (all four fields required) or an override of a built-in one (only the fields that change) |
+| `encoding` | One of the supported tokenizer encodings |
+| `inputPricePerMillion` / `outputPricePerMillion` | USD per 1M tokens, ≥ 0 |
+| `contextWindow` | Tokens, > 0 |
+
+`token-analyzer --list-models` shows every model with its values, where it came from
+(`built-in`, `built-in, overridden` or `config`), the default, and which config file was
+loaded. Mistakes in the file, such as `"contextWindow": "128k"`, a misspelled field name or
+a new model missing a field, are reported with the file and field name instead of producing
+wrong numbers.
+
+To estimate a model from another provider, add it with the closest encoding. The cost and
+context maths will be right for the token count shown, but the count itself is only an
+approximation of that provider's tokenizer.
 
 ---
 
@@ -124,6 +228,7 @@ in the findings document.
 ```
 src/
   analyze.ts                    core: counting, tokenizing, cost and context maths (no I/O)
+  config.ts                     model presets, config file loading/validation, precedence
   cli.ts                        command line: flags, reading input, formatting the report
 scripts/
   generate-large-samples.ts     npm run gen:samples – random identifiers, large JSON and log
@@ -135,6 +240,7 @@ samples/
   large/                        generated, git-ignored: orders.json, orders.min.json, app.log
 docs/
   01-tokenization-findings-…md  results and explanations
+token-analyzer.config.example.json   example config file
 tsconfig.json                   type-checking for src/ and scripts/ (no output)
 tsconfig.build.json             compiles src/ into dist/ for the global command
 ```
@@ -162,8 +268,9 @@ tsconfig.build.json             compiles src/ into dist/ for the global command
 
 ## How it works
 
-The code is split so that all the logic you want to understand is in one file with no I/O
-(`src/analyze.ts`), and everything to do with the terminal is in another (`src/cli.ts`).
+The code is split by responsibility. The measurements have no I/O and live in
+`src/analyze.ts`. Deciding *which* model, prices and window to use is in `src/config.ts`.
+Everything to do with the terminal is in `src/cli.ts`.
 
 ### `src/analyze.ts`: the measurements
 
@@ -192,13 +299,22 @@ them as control tokens.
 
 ```ts
 bytesPerToken          = tokenCount === 0 ? 0 : utf8Bytes / tokenCount
-estimatedInputCostUsd  = (tokenCount / 1_000_000) * inputPricePerMillion
-contextUtilization     = contextWindow > 0 ? tokenCount / contextWindow : 0
+estimatedInputCostUsd  = (tokenCount * inputPricePerMillion) / 1_000_000
+estimatedOutputCostUsd = (expectedOutputTokens * outputPricePerMillion) / 1_000_000
+estimatedTotalCostUsd  = input cost + output cost
+contextUtilization     = (tokenCount + expectedOutputTokens) / contextWindow
 ```
 
 - **Bytes per token** shows how well the tokenizer compresses this kind of text: ~5 for
   English prose, under 2 for random strings. The guard avoids `NaN` for an empty file.
-- **Cost** divides by one million first because providers quote prices per 1M tokens.
+- **Cost** divides by one million because providers quote prices per 1M tokens. It
+  multiplies *first* and divides *last*: `2 / 1_000_000` is not exactly representable in
+  binary floating point, and multiplying that tiny error by the price shows up as
+  `0.0000049999999999999996` instead of `0.000005`.
+- **Output tokens** are optional and default to 0. They are priced separately (usually several
+  times the input price) and they **share the context window** with the input, so they are
+  added to utilization: a model with a 128k window cannot read 127k tokens and then write a
+  2k-token answer.
 - **Utilization** is a fraction (`0.5` = 50%) and may exceed 1, which the CLI flags with
   `⚠ exceeds context window`.
 
@@ -206,6 +322,34 @@ contextUtilization     = contextWindow > 0 ? tokenCount / contextWindow : 0
 `--show-tokens` prints. Tokens are byte sequences, so a token can hold half a character.
 Decoding it alone produces U+FFFD (`�`), and the function marks such pieces `partial: true`
 instead of hiding them, because that split is part of what you are trying to see.
+
+### `src/config.ts`: which settings to use
+
+**`ModelProfile`** bundles the four values that change together when you switch models:
+`encoding`, `inputPricePerMillion`, `outputPricePerMillion` and `contextWindow`.
+`BUILT_IN_MODELS` holds the presets.
+
+**`loadConfig(explicitPath?)`** finds the config file. An explicit `--config` path must exist
+(a typo should fail, not be silently ignored). The default locations are optional: no file
+simply means built-in values. `XDG_CONFIG_HOME` is the standard Linux/macOS variable for
+where user configuration lives, defaulting to `~/.config`.
+
+**`validateConfig()`** checks every field by hand instead of trusting the JSON's shape: types,
+non-negative prices, a positive context window, a supported encoding, and no unknown field
+names. JSON has no schema of its own, so without these checks `"contextWindow": "128k"` would
+turn into `NaN` deep inside the maths, and a misspelled `"inputPrice"` would be silently
+ignored. Each error names the file and the field. A `"$comment"` key is allowed, because JSON
+has no comments.
+
+**`availableModels(config)`** merges the config's models over the built-ins with object
+spread: `{ ...BUILT_IN_MODELS[name], ...partial }`. Later keys win, so overriding a built-in
+only needs the fields that change. A brand-new model has nothing to merge with, so it must
+supply all four fields, and the function checks that.
+
+**`resolveSettings(overrides, config)`** applies the precedence. It picks the model
+(`--model`, then `defaultModel`, then `gpt-4o`), then takes each value from the flag if given,
+otherwise from the model. It uses `??` rather than `||` throughout: `||` treats `0` as
+"missing", so `--price 0` for a free local model would wrongly fall back to the model's price.
 
 ### `src/cli.ts`: the command line
 
@@ -216,31 +360,29 @@ instead of hiding them, because that split is part of what you are trying to see
    arrives as a boolean plus a positional `"20"`. The code takes a plain-number positional as
    the count, but only if another input (a file or `--text`) is still left, so a file named
    `20` still works on its own.
-3. **`readInput()`** picks the source: `--text` wins, then `-` reads stdin (`readFileSync(0)`,
+3. **Overrides.** Each flag is parsed into `undefined` when absent, not into a default
+   value. That distinction is what lets `resolveSettings()` know which values the user chose
+   and which should come from the model.
+4. **`readInput()`** picks the source: `--text` wins, then `-` reads stdin (`readFileSync(0)`,
    file descriptor 0 is stdin), then a file path. Files are read as UTF-8. The label shows a
    short relative path for files under the current folder and the absolute path otherwise,
    because `../../../..` is harder to read than an absolute path.
-4. **Validation.** `parseNumber()` rejects anything that is not a finite, non-negative number,
-   so `--price abc` fails clearly instead of reporting a cost of `NaN`. It accepts `200_000`
-   and `200,000` for readability. `parseEncoding()` checks the name against
-   `SUPPORTED_ENCODINGS`.
-5. **Formatting.** Integers get thousands separators. Costs below one cent get six decimals
+5. **Validation.** `parseNumber()` rejects anything that is not a finite, non-negative number
+   (positive for `--context`), so `--price abc` fails clearly instead of reporting a cost of
+   `NaN`. It accepts `200_000` and `200,000` for readability. `parseEncoding()` checks the
+   name against `SUPPORTED_ENCODINGS`.
+6. **Formatting.** Integers get thousands separators. Costs below one cent get six decimals
    so they do not round to `$0.0000`. Utilization below 1% gets four decimals for the same
-   reason.
-6. **Errors.** Usage mistakes throw a `UsageError` and print the help with exit code 2. Other
-   errors (file not found, permission denied) print just the message with exit code 1.
+   reason. The output cost lines appear only when `--output-tokens` (or `outputTokens` in the
+   config) is above 0. Otherwise they would always say `$0`.
+7. **`--json`** prints the settings actually used plus every number, without the full
+   token-ID array, which for a large file would be millions of numbers. With `--show-tokens`
+   it includes the first n token pieces.
+8. **Errors.** Usage mistakes (`UsageError`, or `parseArgs` errors such as an unknown flag,
+   recognised by their `ERR_PARSE_ARGS_*` code) print the help with exit code 2. Config and
+   runtime errors (invalid config, file not found) print just the message with exit code 1.
    `process.exitCode` is set rather than calling `process.exit()`, so output is never cut off
    before it is flushed.
-
-### Defaults
-
-| Setting | Default | Source |
-|---|---|---|
-| Encoding | `o200k_base` | The tokenizer of GPT-4o and later OpenAI models |
-| Price | $2.50 per 1M input tokens | GPT-4o's published input price at the time of writing |
-| Context | 128,000 tokens | GPT-4o's context window |
-
-Prices change often. Pass `--price` and `--context` for the model you actually use.
 
 ---
 
@@ -265,6 +407,14 @@ directly), and `rewriteRelativeImportExtensions` in `tsconfig.build.json` rewrit
 writes nothing. `tsconfig.build.json` extends it and compiles only `src/`, because the scripts
 are development tools, not part of the command.
 
+**Why a JSON config file and not YAML or environment variables?** JSON is parsed by Node
+with no dependency. A file holds a whole table of models, which environment variables do not
+do well. Flags cover one-off changes, and the file covers the settings you always want.
+
+**Why are prices data and not code?** They change several times a year. Keeping them in
+`BUILT_IN_MODELS` as plain values, overridable per field from a config file, means a price
+change never requires editing logic.
+
 **Why a seeded random generator for the samples?** `Math.random()` cannot be seeded, so every
 run would produce different files and different numbers. `mulberry32(42)` makes the
 generated samples, and so the numbers in the findings document, identical on every run.
@@ -276,8 +426,11 @@ generated samples, and so the numbers in the findings document, identical on eve
 - **Token counts are exact only for OpenAI models.** Other providers use different tokenizers.
   For Claude the numbers are an approximation. Anthropic's token-counting API gives exact
   counts for Claude models.
-- **Input cost only.** Output tokens, usually priced several times higher, and per-message
-  formatting tokens of chat APIs are not included.
+- **Output cost is an estimate you supply.** The tool cannot know how long a response will be.
+  `--output-tokens` is your guess. Per-message formatting tokens of chat APIs, system prompts,
+  tool definitions, prompt caching and batch discounts are not included.
+- **Built-in prices go stale.** They were checked in December 2026. Correct them in a config
+  file when they change.
 - **Text files only.** Input is decoded as UTF-8, and invalid bytes become U+FFFD.
 - **Whole file in memory.** Fine for files of tens of MB. The 3.5 MB sample log takes about
   0.8 seconds, including Node start-up.
