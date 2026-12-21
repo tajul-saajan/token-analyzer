@@ -25,6 +25,13 @@ export interface AnalysisOptions {
   inputPricePerMillion: number;
   /** Maximum tokens the model accepts in one request (its context window). */
   contextWindow: number;
+  /** USD per 1M output tokens. Optional: 0 when you only care about input. */
+  outputPricePerMillion?: number;
+  /**
+   * How many tokens you expect the model to generate. They cost the output price AND take up
+   * room in the same context window as the input, so they are counted in utilization too.
+   */
+  expectedOutputTokens?: number;
 }
 
 export interface Analysis {
@@ -33,7 +40,10 @@ export interface Analysis {
   tokenCount: number;
   bytesPerToken: number;
   estimatedInputCostUsd: number;
-  contextUtilization: number; // 0..1, can exceed 1 when the input does not fit
+  estimatedOutputCostUsd: number;
+  estimatedTotalCostUsd: number;
+  /** (input tokens + expected output tokens) / context window. 0..1, above 1 = does not fit. */
+  contextUtilization: number;
   tokens: number[];
 }
 
@@ -80,6 +90,13 @@ export function analyze(text: string, opts: AnalysisOptions): Analysis {
   const tokens = tokenize(text, opts.encoding);
   const tokenCount = tokens.length;
   const utf8Bytes = countUtf8Bytes(text);
+  const outputTokens = opts.expectedOutputTokens ?? 0;
+
+  // Price is quoted per 1M tokens: cost = tokens × price ÷ 1,000,000.
+  // Multiply first, divide last: tokens / 1e6 is usually not exactly representable in binary
+  // floating point, and multiplying that error by the price shows up as 0.0000049999999999999996.
+  const inputCost = (tokenCount * opts.inputPricePerMillion) / 1_000_000;
+  const outputCost = (outputTokens * (opts.outputPricePerMillion ?? 0)) / 1_000_000;
 
   return {
     utf8Bytes,
@@ -88,9 +105,10 @@ export function analyze(text: string, opts: AnalysisOptions): Analysis {
     // Higher = the tokenizer compresses this text well (common English is ~4+).
     // Guard against division by zero for empty input.
     bytesPerToken: tokenCount === 0 ? 0 : utf8Bytes / tokenCount,
-    // Price is quoted per 1M tokens, so scale the count down to millions first.
-    estimatedInputCostUsd: (tokenCount / 1_000_000) * opts.inputPricePerMillion,
-    contextUtilization: opts.contextWindow > 0 ? tokenCount / opts.contextWindow : 0,
+    estimatedInputCostUsd: inputCost,
+    estimatedOutputCostUsd: outputCost,
+    estimatedTotalCostUsd: inputCost + outputCost,
+    contextUtilization: opts.contextWindow > 0 ? (tokenCount + outputTokens) / opts.contextWindow : 0,
     tokens,
   };
 }
