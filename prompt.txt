@@ -1,0 +1,30 @@
+I would like to use a token analyzer tool to understand tokenization of LLM as I am 
+learning AI engineering from first principles.
+
+Create a small utility that accepts a file or text input and reports:
+
+```bash
+$ token-analyzer ./src/service.ts
+
+File: src/service.ts
+UTF-8 bytes: ...
+Unicode code points: ...
+Token count: ...
+Bytes per token: ...
+Estimated input cost: ...
+Context utilization: ...
+```
+
+The utility should support configurable encoding, input pricing, and context capacity.
+
+Assignment checklist
+
+[ ] Implement text and file input
+[ ] Integrate a model-compatible tokenizer
+[ ] Calculate token count, bytes and code points
+[ ] Compare English, Bengali and TypeScript samples
+[ ] Compare readable identifiers, abbreviations and random strings
+[ ] Analyze a source file and a large JSON or log file
+[ ] Calculate estimated context utilization and inference cost
+
+> I do not just want delegate to AI but understand every line of code and reasoning in the process
