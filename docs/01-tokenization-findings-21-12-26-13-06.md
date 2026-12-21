@@ -294,16 +294,24 @@ message, the part a model needs to reason about, is a small fraction of the cost
 
 ## 6. Cost and context utilization
 
-The tool uses two formulas:
+The tool uses these formulas:
 
 ```
-estimated input cost  = tokens / 1,000,000 × price per 1M input tokens
-context utilization   = tokens / context window
+estimated input cost   = input tokens  × price per 1M input tokens  / 1,000,000
+estimated output cost  = output tokens × price per 1M output tokens / 1,000,000
+estimated total cost   = input cost + output cost
+context utilization    = (input tokens + output tokens) / context window
 ```
 
-Prices are quoted per **million** tokens, so the count is scaled to millions first. With the
-defaults ($2.50 per 1M input tokens, a 128,000-token window, GPT-4o's published figures at the
-time of writing):
+Prices are quoted per **million** tokens, hence the division. The code multiplies first and
+divides last, because `tokens / 1,000,000` is usually not exactly representable in binary
+floating point. Dividing first turned $0.000005 into `0.0000049999999999999996`.
+
+"Output tokens" is the response length you *expect* (`--output-tokens`). The tool cannot know
+it in advance, so it is 0 unless you give it. The first part of this section covers input
+only, and [output tokens](#output-tokens-the-other-half-of-the-bill) follow below.
+
+With the default model, `gpt-4o` ($2.50 per 1M input tokens, a 128,000-token window):
 
 | File | Tokens (o200k) | Input cost | % of 128k | % of 200k | % of 1M |
 |---|---:|---:|---:|---:|---:|
@@ -331,10 +339,57 @@ Worked example for `src/cli.ts`: 1,874 / 1,000,000 × $2.50 = **$0.0047**, and
   conversation **and the model's output**, and answer quality tends to drop when the window is
   packed with irrelevant data.
 
+### Output tokens: the other half of the bill
+
+Every request has two parts: the tokens you send (input) and the tokens the model generates
+(output). Output tokens are priced higher. For all three built-in models the output price is
+**4× the input price**: $2.50 / $10 for `gpt-4o`, $0.15 / $0.60 for `gpt-4o-mini` and
+$2 / $8 for `gpt-4.1`, per 1M tokens (OpenAI Standard tier, checked December 2026). Generating
+is more expensive than reading: the model processes the whole input in one parallel pass but
+produces output one token at a time, each needing its own pass through the model.
+
+The same two requests, each with an expected 2,000-token answer (`--output-tokens 2000`),
+across the three built-in models:
+
+| Input | Model | Input tokens | Input cost | Output cost | Total | Output share | Utilization |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `service.ts` | `gpt-4o` | 186 | $0.000465 | $0.0200 | $0.0205 | 97.7% | 1.71% |
+| `service.ts` | `gpt-4o-mini` | 186 | $0.000028 | $0.0012 | $0.0012 | 97.7% | 1.71% |
+| `service.ts` | `gpt-4.1` | 186 | $0.000372 | $0.0160 | $0.0164 | 97.7% | 0.21% |
+| `orders.min.json` | `gpt-4o` | 650,476 | $1.6262 | $0.0200 | $1.6462 | 1.2% | 509.75% ⚠ |
+| `orders.min.json` | `gpt-4o-mini` | 650,476 | $0.0976 | $0.0012 | $0.0988 | 1.2% | 509.75% ⚠ |
+| `orders.min.json` | `gpt-4.1` | 650,476 | $1.3010 | $0.0160 | $1.3170 | 1.2% | 62.28% |
+
+**Which side dominates depends on the ratio of input to output, not on the model.** With a
+4× price ratio, output costs as much as input when the output is a quarter of the input:
+
+```
+output share = 4 × output / (input + 4 × output)
+break-even   : output = input / 4
+```
+
+- **Small input, normal answer → output dominates.** For `service.ts`, break-even is only
+  ~47 output tokens (186 / 4). A 2,000-token answer makes output **97.7%** of the bill. Asking
+  for a short answer saves far more than trimming the input: on `gpt-4o`, a 500-token answer
+  costs $0.0055 in total and a 4,000-token answer $0.0405, **7.4× more** for the same input.
+- **Large input, short answer → input dominates.** For `orders.min.json`, the same 2,000-token
+  answer is only **1.2%** of the bill. Here the savings are on the input side: minifying,
+  filtering and stripping IDs, as in [section 5](#5-source-file-vs-large-json-vs-log).
+- **The share is identical across the three models** because all three have the same 4×
+  ratio. The *totals* differ: `gpt-4o-mini` is ~17× cheaper than `gpt-4o` on both sides.
+
+**Output also uses the context window.** The response is written into the same window as the
+input, so the tool counts both: `service.ts` with 2,000 output tokens is 1.71% of 128k, not
+the 0.15% of the input alone. This matters at the edge. `orders.min.json` fits in
+`gpt-4.1`'s window by itself (62%), but with a 400,000-token output reserved it reaches
+**100.28%** and the request would not fit. Real APIs also cap output length separately, at a
+maximum that is much smaller than the window. Check the model's documented limit before
+planning a very long response.
+
 ### What the estimate leaves out
 
-- **Output tokens.** These are usually priced several times higher than input tokens, and
-  this tool only estimates input.
+- **Actual output length.** `--output-tokens` is your guess. The real count is known only after
+  the response, and reasoning models also bill hidden "thinking" tokens as output.
 - **Message formatting.** Chat APIs add a few tokens per message for roles and separators, and
   a system prompt and tool definitions add more on every request.
 - **Caching and batch discounts.** These lower the real price for repeated or non-urgent input.
@@ -356,7 +411,13 @@ Worked example for `src/cli.ts`: 1,874 / 1,000,000 × $2.50 = **$0.0047**, and
 6. **Preprocess logs before sending them**: filter by level, deduplicate repeated messages,
    shorten timestamps. In the example line, 59 of 72 tokens were IDs and timestamps.
 7. **Budget the window, not just the bill**: leave room for the system prompt, conversation
-   history and the answer.
+   history and the answer. `--output-tokens` reserves the answer's share.
+8. **Know which side of the bill you are on.** Output costs 4× input here. With small inputs,
+   output is almost the whole cost (97.7% for `service.ts`), so ask for concise answers. With
+   large inputs, input is almost the whole cost (98.8% for `orders.min.json`), so shrink what
+   you send.
+9. **Model choice can matter more than optimisation.** `gpt-4o-mini` was ~17× cheaper than
+   `gpt-4o` for the same tokens, more than any of the input reductions above.
 
 ---
 
@@ -366,8 +427,9 @@ Worked example for `src/cli.ts`: 1,874 / 1,000,000 × $2.50 = **$0.0047**, and
   (GPT-4, GPT-3.5-turbo) and `o200k_base` (GPT-4o, GPT-4.1, o-series). Other providers use
   their own tokenizers. Claude's tokenizer is not published, so for Claude these counts are
   only an approximation. Anthropic's token-counting API gives exact counts for Claude models.
-- **Prices change.** The $2.50 default is GPT-4o's published input price at the time of
-  writing. Always pass `--price` with the current figure for the model you use.
+- **Prices change.** The built-in model prices are OpenAI's Standard-tier list prices checked
+  in December 2026. Correct them in `token-analyzer.config.json` or pass `--price` and
+  `--output-price` with the current figures for the model you use.
 - **Special tokens are tokenized as text.** A file containing `<|endoftext|>` is counted as
   ordinary characters (several tokens), not as one control token. This is deliberate: we are
   measuring files, not building prompts.
@@ -388,6 +450,11 @@ npm run compare         # every table in this document
 # Single files, and the actual token boundaries
 npm run analyze -- samples/bengali.txt --show-tokens 20
 npm run analyze -- samples/bengali.txt --encoding cl100k_base --show-tokens 20
+
+# Output cost table (section 6): repeat for each model and file
+npm run analyze -- samples/service.ts --model gpt-4o-mini --output-tokens 2000
+npm run analyze -- samples/large/orders.min.json --model gpt-4.1 --output-tokens 2000
+npm run analyze -- --list-models
 ```
 
 The random generator uses a fixed seed (`mulberry32(42)`), so the generated files, and
@@ -407,5 +474,8 @@ therefore every number here, are identical on every run.
    What is the new tokens-per-line figure?
 5. Compare `p50k_base` (Codex era) on `service.ts`. How did code tokenization change between
    encodings?
-6. Implement a tiny BPE trainer: start from bytes, count adjacent pairs in `english.txt`,
+6. Pick a real task, such as "review this file" or "summarise these logs", and run it against a
+   model. Note the actual output token count from the API response and compare it with your
+   `--output-tokens` guess. How far off were you, and which side of the bill dominated?
+7. Implement a tiny BPE trainer: start from bytes, count adjacent pairs in `english.txt`,
    merge the most frequent pair, repeat 50 times, and look at which tokens appear first.
