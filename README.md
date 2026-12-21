@@ -38,6 +38,7 @@ window, or select context for a 128k one?) is worked through in
 - [How it works](#how-it-works)
 - [Design decisions](#design-decisions)
 - [Limitations](#limitations)
+- [Future improvements](#future-improvements)
 
 ---
 
@@ -486,3 +487,45 @@ generated samples, and so the numbers in the findings document, identical on eve
 - **Text files only.** Input is decoded as UTF-8, and invalid bytes become U+FFFD.
 - **Whole file in memory.** Fine for files of tens of MB. The 3.5 MB sample log takes about
   0.8 seconds, including Node start-up.
+
+---
+
+## Future improvements
+
+The top five by **return on effort**: what each would teach or enable, against how much work
+it is. Effort is relative: **S** is an hour or two on top of the existing code, **M** is a new
+module of its own.
+
+| # | Improvement | Effort | Return |
+|---|---|:---:|---|
+| 1 | Directory mode | S | Answers "how big is this repo, and what takes up the space?" |
+| 2 | Token visualizer | S–M | Makes token boundaries visible at a glance |
+| 3 | Agent-loop cost simulator | S | Turns multi-iteration cost reasoning into one command |
+| 4 | Build a BPE tokenizer from scratch | M | Explains *why* tokens split where they do |
+| 5 | Exact Claude token counts | S–M | Real numbers for a second provider's tokenizer |
+
+1. **Directory mode.** `token-analyzer ./src` would report total tokens plus a per-file
+   breakdown sorted by size, skipping what `.gitignore` excludes. The counting already exists,
+   so this is mostly walking a folder and summing the results. It automates the repository
+   measurement in [doc 02, section 3](docs/02-context-strategy-reasoning-21-12-26-13-51.md#3-measured-what-a-repositorys-tokens-are-made-of),
+   which found that only 18% of this repository's tokens are source code.
+2. **Token visualizer.** An HTML page that colours each token, with its ID shown on hover.
+   A Bengali sentence or a UUID cut into coloured pieces shows more than any table.
+   `tokenPieces()` already returns everything the page needs, so the work is presentation.
+3. **Agent-loop cost simulator.** For example
+   `npm run simulate -- --iterations 20 --history-growth 3000 --base 505000`, comparing
+   context strategies including cached-input pricing. It needs a `cachedInputPricePerMillion`
+   field in model profiles (OpenAI Standard tier, December 2026: $1.25 `gpt-4o`, $0.075
+   `gpt-4o-mini`, $0.50 `gpt-4.1` per 1M tokens). It automates the Q3 calculation in
+   [doc 02](docs/02-context-strategy-reasoning-21-12-26-13-51.md#q3-what-happens-to-cumulative-token-consumption-over-20-agent-iterations).
+4. **Build a BPE tokenizer from scratch.** Start from raw bytes, count adjacent pairs, merge
+   the most frequent pair, repeat, and compare the learned vocabulary with `o200k_base` on the
+   same samples. This is more work than the others, but it is the most "first principles"
+   item: the tool currently *uses* a tokenizer, and this would show how one is *made*.
+5. **Exact Claude token counts.** Anthropic's token-counting API returns exact counts for
+   Claude models, whose tokenizer is not published. Comparing them with `o200k_base` on the
+   Bengali, identifier and JSON samples would show how much tokenizers differ between
+   providers. It needs an API key, read from an environment variable and never committed.
+
+Smaller items are not listed here: consistent exit codes, formatting prices as `$2.50`, sharing
+the price between `compare.ts` and the built-in models, warning about binary input, and a grapheme count line.
