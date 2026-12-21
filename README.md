@@ -26,6 +26,10 @@ and logs, input and output cost, context) is summarised in [Key findings](#key-f
 written up in full in
 **[docs/01-tokenization-findings-21-12-26-13-06.md](docs/01-tokenization-findings-21-12-26-13-06.md)**.
 
+Applying those numbers to agent design (a 500k-token repository: load all of it into a 1M
+window, or select context for a 128k one?) is worked through in
+**[docs/02-context-strategy-reasoning-21-12-26-13-51.md](docs/02-context-strategy-reasoning-21-12-26-13-51.md)**.
+
 - [Key findings](#key-findings)
 - [Quick start](#quick-start)
 - [Usage](#usage)
@@ -287,6 +291,7 @@ samples/
   large/                        generated, git-ignored: orders.json, orders.min.json, app.log
 docs/
   01-tokenization-findings-…md  results and explanations
+  02-context-strategy-reasoning-…md   reasoning exercise: full-repo vs selective context for agents
 token-analyzer.config.example.json   example config file
 tsconfig.json                   type-checking for src/ and scripts/ (no output)
 tsconfig.build.json             compiles src/ into dist/ for the global command
