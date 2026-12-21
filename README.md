@@ -22,9 +22,11 @@ The model, prices, context window and expected response length are all configura
 flags, model presets or a config file. See [Configuration](#configuration).
 
 What the measurements show (English vs Bengali, readable vs abbreviated identifiers, JSON
-and logs, cost and context) is written up in
+and logs, input and output cost, context) is summarised in [Key findings](#key-findings) and
+written up in full in
 **[docs/01-tokenization-findings-21-12-26-13-06.md](docs/01-tokenization-findings-21-12-26-13-06.md)**.
 
+- [Key findings](#key-findings)
 - [Quick start](#quick-start)
 - [Usage](#usage)
 - [Configuration](#configuration)
@@ -32,6 +34,51 @@ and logs, cost and context) is written up in
 - [How it works](#how-it-works)
 - [Design decisions](#design-decisions)
 - [Limitations](#limitations)
+
+---
+
+## Key findings
+
+Measured with this tool on the samples in `samples/`. Explanations and the full tables are in
+the [findings document](docs/01-tokenization-findings-21-12-26-13-06.md).
+
+**Tokens depend on the tokenizer, not just the text.**
+
+| Text | Bytes | Tokens `cl100k_base` | Tokens `o200k_base` |
+|---|---:|---:|---:|
+| English paragraph | 300 | 61 | 61 |
+| Same paragraph in Bengali | 715 | 346 | 92 |
+| Readable identifiers (12) | 282 | 55 | 56 |
+| Abbreviated identifiers (12) | 147 | 67 | 64 |
+| Random strings, same lengths (12) | 282 | 211 | 199 |
+
+- **Language.** Bengali costs 5.7× more than English with the older `cl100k_base`, and still
+  1.5× more with `o200k_base`, for the same meaning.
+- **Identifiers.** Abbreviations are 48% shorter but use *more* tokens than readable names.
+  The tokenizer rewards common words, not short ones.
+- **Structured data and logs.** Minifying JSON removed 31% of its tokens. A UUID costs about
+  21 tokens. In a typical log line, 59 of 72 tokens were timestamps and IDs.
+
+**Output usually costs 4× input, so which side dominates depends on the request's shape.**
+With a 2,000-token answer (`--output-tokens 2000`):
+
+| Input | Model | Input cost | Output cost | Total | Output share |
+|---|---|---:|---:|---:|---:|
+| `service.ts` (186 tokens) | `gpt-4o` | $0.000465 | $0.0200 | $0.0205 | 97.7% |
+| `service.ts` (186 tokens) | `gpt-4o-mini` | $0.000028 | $0.0012 | $0.0012 | 97.7% |
+| `orders.min.json` (650,476 tokens) | `gpt-4o` | $1.6262 | $0.0200 | $1.6462 | 1.2% |
+| `orders.min.json` (650,476 tokens) | `gpt-4.1` | $1.3010 | $0.0160 | $1.3170 | 1.2% |
+
+- **Small input, normal answer: output dominates.** Ask for concise answers. On `gpt-4o`, a
+  4,000-token answer about `service.ts` costs 7.4× as much as a 500-token one.
+- **Large input, short answer: input dominates.** Shrink what you send: minify, filter, strip
+  IDs.
+- **Output costs as much as input once it reaches a quarter of the input's length**
+  (with a 4× price ratio). The output share is the same on every built-in model because they
+  all have that ratio. The totals differ: `gpt-4o-mini` is about 17× cheaper than `gpt-4o`.
+- **The answer shares the context window.** `orders.min.json` fills 62% of `gpt-4.1`'s
+  1,047,576-token window on its own, but 100.28% with a 400,000-token answer reserved, which
+  would not fit.
 
 ---
 
