@@ -1,0 +1,22 @@
+{
+  "$comment": "Copy to token-analyzer.config.json (this folder) or ~/.config/token-analyzer/config.json. All fields are optional.",
+  "defaultModel": "gpt-4o-mini",
+  "outputTokens": 1000,
+  "models": {
+    "gpt-4o": {
+      "inputPricePerMillion": 2.5
+    },
+    "gpt-4-legacy": {
+      "encoding": "cl100k_base",
+      "inputPricePerMillion": 30,
+      "outputPricePerMillion": 60,
+      "contextWindow": 8192
+    },
+    "local-llm": {
+      "encoding": "cl100k_base",
+      "inputPricePerMillion": 0,
+      "outputPricePerMillion": 0,
+      "contextWindow": 32768
+    }
+  }
+}
