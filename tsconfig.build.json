@@ -1,0 +1,14 @@
+{
+  // Build config: compile only src/ into dist/ for the global `token-analyzer` command.
+  // tsconfig.json (typecheck only) still covers src, scripts and test.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "allowImportingTsExtensions": false,
+    "rootDir": "src",
+    "outDir": "dist",
+    // Source imports "./analyze.ts" (so tsx can run it directly); in dist/ that must be "./analyze.js".
+    "rewriteRelativeImportExtensions": true
+  },
+  "include": ["src"]
+}

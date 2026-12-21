@@ -1,0 +1,27 @@
+{
+  "name": "token-analyzer",
+  "version": "0.1.0",
+  "description": "Learning tool: inspect how text and files are tokenized, and what that means for cost and context.",
+  "type": "module",
+  "bin": {
+    "token-analyzer": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "analyze": "tsx src/cli.ts",
+    "compare": "tsx scripts/compare.ts",
+    "gen:samples": "tsx scripts/generate-large-samples.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "js-tiktoken": "^1.0.21"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2"
+  }
+}
