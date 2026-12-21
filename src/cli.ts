@@ -2,43 +2,53 @@
 // The line above (a "shebang") tells the shell to run this file with node once compiled to dist/cli.js.
 // tsc copies it into the output unchanged; tsx ignores it during development.
 
-// Command-line front end: parse flags, read input, call analyze(), print a report.
-// All the tokenization logic lives in analyze.ts; this file only does I/O.
+// Command-line front end: parse flags, load settings, read input, call analyze(), print a report.
+// Tokenization logic lives in analyze.ts and settings logic in config.ts; this file only does I/O.
 
 import { readFileSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { analyze, SUPPORTED_ENCODINGS, tokenPieces, type Analysis, type TiktokenEncoding } from "./analyze.ts";
 import {
-  analyze,
-  SUPPORTED_ENCODINGS,
-  tokenPieces,
-  type Analysis,
-  type TiktokenEncoding,
-} from "./analyze.ts";
-
-// Defaults describe GPT-4o: it uses o200k_base, has a 128k-token context window and
-// was listed at $2.50 per 1M input tokens. Prices change – override with --price.
-const DEFAULTS = {
-  encoding: "o200k_base" as TiktokenEncoding,
-  price: 2.5,
-  context: 128_000,
-};
+  availableModels,
+  BUILT_IN_MODELS,
+  configSearchPaths,
+  DEFAULT_MODEL,
+  loadConfig,
+  resolveSettings,
+  type LoadedConfig,
+  type Overrides,
+  type Settings,
+} from "./config.ts";
 
 const HELP = `Usage:
   token-analyzer <file>                Analyse a file
   token-analyzer --text "some text"    Analyse a literal string
   cat file | token-analyzer -          Analyse stdin
+  token-analyzer --list-models         Show available models and their settings
 
-Options:
-  -e, --encoding <name>   Tokenizer encoding (default ${DEFAULTS.encoding})
-                          one of: ${SUPPORTED_ENCODINGS.join(", ")}
-  -p, --price <usd>       Input price in USD per 1M tokens (default ${DEFAULTS.price})
-  -c, --context <tokens>  Context window size in tokens (default ${DEFAULTS.context})
-  -s, --show-tokens [n]   Print the first n tokens with their text (default 50)
-  -h, --help              Show this help`;
+Model and pricing (flags override the model's values):
+  -m, --model <name>          Model preset (default ${DEFAULT_MODEL}, or "defaultModel" from config)
+  -e, --encoding <name>       Tokenizer: ${SUPPORTED_ENCODINGS.join(", ")}
+  -p, --price <usd>           Input price in USD per 1M tokens
+      --output-price <usd>    Output price in USD per 1M tokens
+  -c, --context <tokens>      Context window size in tokens
+  -o, --output-tokens <n>     Expected response length; adds output cost and
+                              reserves room in the context window (default 0)
+
+Other:
+      --config <path>         Config file (default: ./token-analyzer.config.json,
+                              then ~/.config/token-analyzer/config.json)
+  -s, --show-tokens [n]       Print the first n tokens with their text (default 50)
+      --json                  Print the result as JSON
+  -h, --help                  Show this help`;
+
+class UsageError extends Error {}
+
+// ---------- input ----------
 
 interface Input {
-  label: string; // "File: x" or "Text" – first line of the report
+  label: string; // "File: x" or "Text (inline)" – first line of the report
   text: string;
 }
 
@@ -63,19 +73,23 @@ function readInput(positional: string | undefined, textFlag: string | undefined)
   throw new UsageError("No input. Pass a file path, --text, or '-' for stdin.");
 }
 
-class UsageError extends Error {}
+// ---------- flag parsing ----------
 
-/** Parse a flag that must be a non-negative number, failing loudly instead of producing NaN. */
-function parseNumber(name: string, raw: string | undefined, fallback: number): number {
-  if (raw === undefined) return fallback;
+/**
+ * Parse a numeric flag, failing loudly instead of producing NaN.
+ * Returns undefined when the flag was not given, so the model's value is used instead.
+ */
+function parseNumber(name: string, raw: string | undefined, opts: { positive?: boolean } = {}): number | undefined {
+  if (raw === undefined) return undefined;
   // Allow "200_000" or "200,000" for readability.
   const n = Number(raw.replace(/[_,]/g, ""));
-  if (!Number.isFinite(n) || n < 0) throw new UsageError(`--${name} must be a non-negative number, got "${raw}"`);
+  const ok = Number.isFinite(n) && n >= 0 && !(opts.positive && n === 0);
+  if (!ok) throw new UsageError(`--${name} must be a ${opts.positive ? "positive" : "non-negative"} number, got "${raw}"`);
   return n;
 }
 
-function parseEncoding(raw: string | undefined): TiktokenEncoding {
-  if (raw === undefined) return DEFAULTS.encoding;
+function parseEncoding(raw: string | undefined): TiktokenEncoding | undefined {
+  if (raw === undefined) return undefined;
   if (!(SUPPORTED_ENCODINGS as readonly string[]).includes(raw)) {
     throw new UsageError(`Unknown encoding "${raw}". Use one of: ${SUPPORTED_ENCODINGS.join(", ")}`);
   }
@@ -91,18 +105,31 @@ function formatCost(usd: number): string {
   return usd >= 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(6)}`;
 }
 
-function formatReport(input: Input, a: Analysis, encoding: string, price: number, context: number): string {
+function formatReport(input: Input, a: Analysis, s: Settings): string {
   const pct = (a.contextUtilization * 100).toFixed(a.contextUtilization < 0.01 ? 4 : 2);
   const overflow = a.contextUtilization > 1 ? "  ⚠ exceeds context window" : "";
-  return [
+  const lines = [
     input.label,
+    `Model: ${s.model}`,
     `UTF-8 bytes: ${int(a.utf8Bytes)}`,
     `Unicode code points: ${int(a.codePoints)}`,
-    `Token count: ${int(a.tokenCount)} (${encoding})`,
+    `Token count: ${int(a.tokenCount)} (${s.encoding})`,
     `Bytes per token: ${a.bytesPerToken.toFixed(2)}`,
-    `Estimated input cost: ${formatCost(a.estimatedInputCostUsd)} (at $${price}/1M tokens)`,
-    `Context utilization: ${pct}% of ${int(context)} tokens${overflow}`,
-  ].join("\n");
+    `Estimated input cost: ${formatCost(a.estimatedInputCostUsd)} (at $${s.inputPricePerMillion}/1M input tokens)`,
+  ];
+  // Output lines only when an expected response length was given; otherwise they would always be $0.
+  if (s.outputTokens > 0) {
+    lines.push(
+      `Estimated output cost: ${formatCost(a.estimatedOutputCostUsd)} ` +
+        `(${int(s.outputTokens)} tokens at $${s.outputPricePerMillion}/1M output tokens)`,
+      `Estimated total cost: ${formatCost(a.estimatedTotalCostUsd)}`,
+      `Context utilization: ${pct}% of ${int(s.contextWindow)} tokens ` +
+        `(${int(a.tokenCount)} input + ${int(s.outputTokens)} output)${overflow}`,
+    );
+  } else {
+    lines.push(`Context utilization: ${pct}% of ${int(s.contextWindow)} tokens${overflow}`);
+  }
+  return lines.join("\n");
 }
 
 function formatTokens(a: Analysis, encoding: TiktokenEncoding, limit: number): string {
@@ -116,6 +143,40 @@ function formatTokens(a: Analysis, encoding: TiktokenEncoding, limit: number): s
   return `\nTokens (index, id, text):\n${lines.join("\n")}${more}`;
 }
 
+function formatJson(input: Input, a: Analysis, s: Settings, showTokens: number): string {
+  // Leave out the full token-ID array: for a large file it is millions of numbers.
+  const { tokens, ...numbers } = a;
+  const result: Record<string, unknown> = { input: input.label, settings: s, ...numbers };
+  if (showTokens) {
+    result.tokens = tokenPieces(tokens.slice(0, showTokens), s.encoding);
+  }
+  return JSON.stringify(result, null, 2);
+}
+
+function formatModelList(loaded: LoadedConfig): string {
+  const models = availableModels(loaded.config);
+  const defaultName = loaded.config.defaultModel ?? DEFAULT_MODEL;
+  const userModels = loaded.config.models ?? {};
+  const rows = Object.entries(models).map(([name, m]) => {
+    const source = !(name in userModels) ? "built-in" : name in BUILT_IN_MODELS ? "built-in, overridden" : "config";
+    return [
+      (name === defaultName ? "* " : "  ") + name,
+      m.encoding,
+      `$${m.inputPricePerMillion}`,
+      `$${m.outputPricePerMillion}`,
+      int(m.contextWindow),
+      source,
+    ];
+  });
+  const headers = ["  model", "encoding", "input/1M", "output/1M", "context", "source"];
+  const widths = headers.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i]!.length)));
+  const fmt = (r: string[]) => r.map((c, i) => c.padEnd(widths[i]!)).join("  ").trimEnd();
+  const configLine = loaded.path
+    ? `Config: ${loaded.path}`
+    : `Config: none found (looked in ${configSearchPaths().join(", ")})`;
+  return [fmt(headers), ...rows.map(fmt), "", "* = default model", configLine].join("\n");
+}
+
 // ---------- main ----------
 
 function main(argv: string[]): number {
@@ -124,16 +185,29 @@ function main(argv: string[]): number {
     allowPositionals: true,
     options: {
       text: { type: "string", short: "t" },
+      model: { type: "string", short: "m" },
       encoding: { type: "string", short: "e" },
       price: { type: "string", short: "p" },
+      "output-price": { type: "string" },
       context: { type: "string", short: "c" },
+      "output-tokens": { type: "string", short: "o" },
+      config: { type: "string" },
+      "list-models": { type: "boolean" },
       "show-tokens": { type: "boolean", short: "s" },
+      json: { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
   });
 
   if (values.help) {
     console.log(HELP);
+    return 0;
+  }
+
+  const loaded = loadConfig(values.config);
+
+  if (values["list-models"]) {
+    console.log(formatModelList(loaded));
     return 0;
   }
 
@@ -147,24 +221,47 @@ function main(argv: string[]): number {
     if (i !== -1 && otherInputRemains) showTokens = Number(positionals.splice(i, 1)[0]);
   }
 
-  const encoding = parseEncoding(values.encoding);
-  const price = parseNumber("price", values.price, DEFAULTS.price);
-  const context = parseNumber("context", values.context, DEFAULTS.context);
+  // Flags only override what they name; everything else comes from the model / config.
+  const overrides: Overrides = {
+    model: values.model,
+    encoding: parseEncoding(values.encoding),
+    inputPricePerMillion: parseNumber("price", values.price),
+    outputPricePerMillion: parseNumber("output-price", values["output-price"]),
+    contextWindow: parseNumber("context", values.context, { positive: true }),
+    outputTokens: parseNumber("output-tokens", values["output-tokens"]),
+  };
+  const settings = resolveSettings(overrides, loaded.config);
   const input = readInput(positionals[0], values.text);
 
-  const result = analyze(input.text, { encoding, inputPricePerMillion: price, contextWindow: context });
+  const result = analyze(input.text, {
+    encoding: settings.encoding,
+    inputPricePerMillion: settings.inputPricePerMillion,
+    outputPricePerMillion: settings.outputPricePerMillion,
+    contextWindow: settings.contextWindow,
+    expectedOutputTokens: settings.outputTokens,
+  });
 
-  console.log(formatReport(input, result, encoding, price, context));
-  if (showTokens) console.log(formatTokens(result, encoding, showTokens));
+  if (values.json) {
+    console.log(formatJson(input, result, settings, showTokens));
+  } else {
+    console.log(formatReport(input, result, settings));
+    if (showTokens) console.log(formatTokens(result, settings.encoding, showTokens));
+  }
   return 0;
 }
+
+// parseArgs throws errors with codes like ERR_PARSE_ARGS_UNKNOWN_OPTION for bad flags.
+const isParseArgsError = (err: unknown) =>
+  err instanceof Error && String((err as NodeJS.ErrnoException).code ?? "").startsWith("ERR_PARSE_ARGS");
 
 try {
   process.exitCode = main(process.argv.slice(2));
 } catch (err) {
-  // Usage mistakes get a short message + help; anything else (e.g. file not found) just the message.
+  // Usage mistakes get the message + help (exit 2); config problems and runtime errors such as
+  // "file not found" get just the message (exit 1).
+  const usage = err instanceof UsageError || isParseArgsError(err);
   const msg = err instanceof Error ? err.message : String(err);
   console.error(`token-analyzer: ${msg}`);
-  if (err instanceof UsageError) console.error(`\n${HELP}`);
-  process.exitCode = err instanceof UsageError ? 2 : 1;
+  if (usage) console.error(`\n${HELP}`);
+  process.exitCode = usage ? 2 : 1;
 }
