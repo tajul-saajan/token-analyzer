@@ -1,0 +1,1 @@
+Tokenization is the first step in how a language model reads text. The model does not see letters or words; it sees numbers called tokens. Common words become a single token, while rare words are split into several pieces. This is why the same sentence can cost more in one language than in another.
